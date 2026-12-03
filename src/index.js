@@ -2,11 +2,21 @@ const { EventEmitter } = require('node:events');
 
 const TikTokHttpClient = require('./lib/tiktokHttpClient.js');
 const WebcastWebsocket = require('./lib/webcastWebsocket.js');
-const { getRoomIdFromMainPageHtml, validateAndNormalizeUniqueId } = require('./lib/tiktokUtils.js');
+const { getRoomIdFromMainPageHtml, validateAndNormalizeUniqueId, addUniqueId, removeUniqueId } = require('./lib/tiktokUtils.js');
 const { simplifyObject } = require('./lib/webcastDataConverter.js');
 const { deserializeMessage, deserializeWebsocketMessage } = require('./lib/webcastProtobuf.js');
 
 const Config = require('./lib/webcastConfig.js');
+const {
+    AlreadyConnectingError,
+    AlreadyConnectedError,
+    UserOfflineError,
+    NoWSUpgradeError,
+    InvalidSessionIdError,
+    InvalidResponseError,
+    ExtractRoomIdError,
+    InitialFetchError,
+} = require('./lib/tiktokErrors');
 
 const ControlEvents = {
     CONNECTED: 'connected',
@@ -76,6 +86,7 @@ class WebcastPushConnection extends EventEmitter {
      * @param {object} [options[].websocketHeaders={}] Custom request headers for websocket.client
      * @param {object} [options[].requestOptions={}] Custom request options for axios. Here you can specify an `httpsAgent` to use a proxy and a `timeout` value for example.
      * @param {object} [options[].websocketOptions={}] Custom request options for websocket.client. Here you can specify an `agent` to use a proxy and a `timeout` value for example.
+     * @param {object} [options[].signProviderOptions={}] Custom request options for the TikTok signing server. By default, the custom server is prioritized and will be attempted first. If you prefer to use it as a fallback, set `isFallback: true`. Here you can specify a `host`, `params`, and `headers`.
      */
     constructor(uniqueId, options) {
         super();
@@ -83,7 +94,7 @@ class WebcastPushConnection extends EventEmitter {
         this.#setOptions(options || {});
 
         this.#uniqueStreamerId = validateAndNormalizeUniqueId(uniqueId);
-        this.#httpClient = new TikTokHttpClient(this.#options.requestHeaders, this.#options.requestOptions, this.#options.sessionId);
+        this.#httpClient = new TikTokHttpClient(this.#options.requestHeaders, this.#options.requestOptions, this.#options.signProviderOptions, this.#options.sessionId);
 
         this.#clientParams = {
             ...Config.DEFAULT_CLIENT_PARAMS,
@@ -106,9 +117,10 @@ class WebcastPushConnection extends EventEmitter {
                 sessionId: null,
                 clientParams: {},
                 requestHeaders: {},
-                websocketHeaders: {},
+                websocketHeaders: Config.DEFAULT_REQUEST_HEADERS,
                 requestOptions: {},
                 websocketOptions: {},
+                signProviderOptions: {},
             },
             providedOptions
         );
@@ -131,14 +143,17 @@ class WebcastPushConnection extends EventEmitter {
      */
     async connect(roomId = null) {
         if (this.#isConnecting) {
-            throw new Error('Already connecting!');
+            throw new AlreadyConnectingError('Already connecting!');
         }
 
         if (this.#isConnected) {
-            throw new Error('Already connected!');
+            throw new AlreadyConnectedError('Already connected!');
         }
 
         this.#isConnecting = true;
+
+        // add streamerId to uu
+        addUniqueId(this.#uniqueStreamerId);
 
         try {
             // roomId already specified?
@@ -155,7 +170,7 @@ class WebcastPushConnection extends EventEmitter {
 
                 // Prevent connections to finished rooms
                 if (this.#roomInfo.status === 4) {
-                    throw new Error('LIVE has ended');
+                    throw new UserOfflineError('LIVE has ended');
                 }
             }
 
@@ -164,13 +179,29 @@ class WebcastPushConnection extends EventEmitter {
                 await this.#fetchAvailableGifts();
             }
 
-            await this.#fetchRoomData(true);
+            try {
+                await this.#fetchRoomData(true);
+            } catch (ex) {
+                let jsonError;
+                let retryAfter;
+
+                try {
+                    jsonError = JSON.parse(ex.response.data.toString());
+                    retryAfter = ex.response.headers?.['retry-after'] ? parseInt(ex.response.headers['retry-after']) : null;
+                } catch (parseErr) {
+                    throw ex;
+                }
+
+                if (!jsonError) throw ex;
+                const errorMessage = jsonError?.error || 'Failed to retrieve the initial room data.';
+                throw new InitialFetchError(errorMessage, retryAfter);
+            }
 
             // Sometimes no upgrade to WebSocket is offered by TikTok
             // In that case we use request polling (if enabled and possible)
             if (!this.#isWsUpgradeDone) {
                 if (!this.#options.enableRequestPolling) {
-                    throw new Error('TikTok does not offer a websocket upgrade and request polling is disabled (`enableRequestPolling` option).');
+                    throw new NoWSUpgradeError('TikTok does not offer a websocket upgrade and request polling is disabled (`enableRequestPolling` option).');
                 }
 
                 if (!this.#options.sessionId) {
@@ -178,7 +209,7 @@ class WebcastPushConnection extends EventEmitter {
                     // The reason for this is that TikTok needs a valid signature if the user is not logged in.
                     // Signing a request every second would generate too much traffic to the signing server.
                     // If a sessionid is present a signature is not required.
-                    throw new Error('TikTok does not offer a websocket upgrade. Please provide a valid `sessionId` to use request polling instead.');
+                    throw new NoWSUpgradeError('TikTok does not offer a websocket upgrade. Please provide a valid `sessionId` to use request polling instead.');
                 }
 
                 this.#startFetchRoomPolling();
@@ -192,6 +223,10 @@ class WebcastPushConnection extends EventEmitter {
             return state;
         } catch (err) {
             this.#handleError(err, 'Error while connecting');
+
+            // remove streamerId from uu on connect fail
+            removeUniqueId(this.#uniqueStreamerId);
+
             throw err;
         } finally {
             this.#isConnecting = false;
@@ -209,6 +244,9 @@ class WebcastPushConnection extends EventEmitter {
 
             // Reset state
             this.#setUnconnected();
+
+            // remove streamerId from uu
+            removeUniqueId(this.#uniqueStreamerId);
 
             this.emit(ControlEvents.DISCONNECTED);
         }
@@ -266,7 +304,7 @@ class WebcastPushConnection extends EventEmitter {
         }
 
         if (!this.#options.sessionId) {
-            throw new Error('Missing SessionId. Please provide your current SessionId to use this feature.');
+            throw new InvalidSessionIdError('Missing SessionId. Please provide your current SessionId to use this feature.');
         }
 
         try {
@@ -290,12 +328,12 @@ class WebcastPushConnection extends EventEmitter {
             // Handle errors
             switch (response?.status_code) {
                 case 20003:
-                    throw new Error('Your SessionId has expired. Please provide a new one.');
+                    throw new InvalidSessionIdError('Your SessionId has expired. Please provide a new one.');
                 default:
-                    throw new Error(`TikTok responded with status code ${response?.status_code}: ${response?.data?.message}`);
+                    throw new InvalidResponseError(`TikTok responded with status code ${response?.status_code}: ${response?.data?.message}`, response);
             }
         } catch (err) {
-            throw new Error(`Failed to send chat message. ${err.message}`);
+            throw new InvalidResponseError(`Failed to send chat message. ${err.message}`, err);
         }
     }
 
@@ -351,11 +389,13 @@ class WebcastPushConnection extends EventEmitter {
                     sourceType: 54,
                 });
 
+                if (roomData.statusCode) throw new InvalidResponseError(`API Error ${roomData.statusCode} (${roomData.message || 'Unknown Error'})`, undefined);
+
                 this.#roomId = roomData.data.user.roomId;
                 this.#clientParams.room_id = roomData.data.user.roomId;
             }
         } catch (err) {
-            throw new Error(`Failed to retrieve room_id from page source. ${err.message}`);
+            throw new ExtractRoomIdError(`Failed to retrieve room_id from page source. ${err.message}`);
         }
     }
 
@@ -364,7 +404,7 @@ class WebcastPushConnection extends EventEmitter {
             let response = await this.#httpClient.getJsonObjectFromWebcastApi('room/info/', this.#clientParams);
             this.#roomInfo = response.data;
         } catch (err) {
-            throw new Error(`Failed to fetch room info. ${err.message}`);
+            throw new InvalidResponseError(`Failed to fetch room info. ${err.message}`, err);
         }
     }
 
@@ -373,7 +413,7 @@ class WebcastPushConnection extends EventEmitter {
             let response = await this.#httpClient.getJsonObjectFromWebcastApi('gift/list/', this.#clientParams);
             this.#availableGifts = response.data.gifts;
         } catch (err) {
-            throw new Error(`Failed to fetch available gifts. ${err.message}`);
+            throw new InvalidResponseError(`Failed to fetch available gifts. ${err.message}`, err);
         }
     }
 
@@ -395,11 +435,11 @@ class WebcastPushConnection extends EventEmitter {
 
     async #fetchRoomData(isInitial) {
         let webcastResponse = await this.#httpClient.getDeserializedObjectFromWebcastApi('im/fetch/', this.#clientParams, 'WebcastResponse', isInitial);
-        let upgradeToWsOffered = !!webcastResponse.wsUrl && !!webcastResponse.wsParam;
+        let upgradeToWsOffered = !!webcastResponse.wsUrl;
 
         if (!webcastResponse.cursor) {
             if (isInitial) {
-                throw new Error('Missing cursor in initial fetch response.');
+                throw new InvalidResponseError('Missing cursor in initial fetch response.');
             } else {
                 this.#handleError(null, 'Missing cursor in fetch response.');
             }
@@ -428,9 +468,12 @@ class WebcastPushConnection extends EventEmitter {
         try {
             // Websocket specific params
             let wsParams = {
-                imprp: webcastResponse.wsParam.value,
                 compress: 'gzip',
             };
+
+            for (let wsParam of webcastResponse.wsParams) {
+                wsParams[wsParam.name] = wsParam.value;
+            }
 
             // Wait until ws connected, then stop request polling
             await this.#setupWebsocket(webcastResponse.wsUrl, wsParams);

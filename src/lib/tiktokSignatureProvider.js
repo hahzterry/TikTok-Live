@@ -1,6 +1,7 @@
 const { EventEmitter } = require('node:events');
 const { getUuc } = require('./tiktokUtils');
 const pkg = require('../../package.json');
+const { SignatureError } = require('./tiktokErrors');
 const axios = require('axios').create({
     timeout: 5000,
     headers: {
@@ -17,11 +18,11 @@ let config = {
 
 let signEvents = new EventEmitter();
 
-function signWebcastRequest(url, headers, cookieJar) {
-    return signRequest('webcast/sign_url', url, headers, cookieJar);
+function signWebcastRequest(url, headers, cookieJar, signProviderOptions) {
+    return signRequest('webcast/sign_url', url, headers, cookieJar, signProviderOptions);
 }
 
-async function signRequest(providerPath, url, headers, cookieJar) {
+async function signRequest(providerPath, url, headers, cookieJar, signProviderOptions) {
     if (!config.enabled) {
         return url;
     }
@@ -30,18 +31,32 @@ async function signRequest(providerPath, url, headers, cookieJar) {
         url,
         client: 'ttlive-node',
         ...config.extraParams,
+        ...signProviderOptions?.params,
     };
 
     params.uuc = getUuc();
+
+    let hostsToTry = [config.signProviderHost, ...config.signProviderFallbackHosts];
+
+    if (signProviderOptions?.host) {
+        // Remove any existing entries of the custom host to avoid duplication
+        hostsToTry = hostsToTry.filter((host) => host !== signProviderOptions.host);
+
+        if (typeof signProviderOptions?.isFallback === 'boolean' && signProviderOptions.isFallback) {
+            hostsToTry.push(signProviderOptions.host);
+        } else {
+            hostsToTry.unshift(signProviderOptions.host);
+        }
+    }
 
     let signHost;
     let signResponse;
     let signError;
 
     try {
-        for (signHost of [config.signProviderHost, ...config.signProviderFallbackHosts]) {
+        for (signHost of hostsToTry) {
             try {
-                signResponse = await axios.get(signHost + providerPath, { params, responseType: 'json' });
+                signResponse = await axios.get(signHost + providerPath, { params, headers: signProviderOptions?.headers, responseType: 'json' });
 
                 if (signResponse.status === 200 && typeof signResponse.data === 'object') {
                     break;
@@ -52,15 +67,15 @@ async function signRequest(providerPath, url, headers, cookieJar) {
         }
 
         if (!signResponse) {
-            throw signError;
+            throw new SignatureError(`Failed to sign request: ${signError.message}; URL: ${url}`, signError);
         }
 
         if (signResponse.status !== 200) {
-            throw new Error(`Status Code: ${signResponse.status}`);
+            throw new SignatureError(`Status Code: ${signResponse.status}`);
         }
 
         if (!signResponse.data?.signedUrl) {
-            throw new Error('missing signedUrl property');
+            throw new SignatureError('missing signedUrl property');
         }
 
         if (headers) {
@@ -94,7 +109,7 @@ async function signRequest(providerPath, url, headers, cookieJar) {
             return url;
         }
 
-        throw new Error(`Failed to sign request: ${error.message}; URL: ${url}`);
+        throw new SignatureError(`Failed to sign request: ${error.message}; URL: ${url}`);
     }
 }
 

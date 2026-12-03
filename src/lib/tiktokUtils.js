@@ -1,6 +1,16 @@
+const { UserOfflineError, InvalidUniqueIdError } = require('./tiktokErrors');
 let uu = [];
 
 function getRoomIdFromMainPageHtml(mainPageHtml) {
+    let idx = 0;
+    do {
+        // loop thru many "room" excerpts and look for a match
+        idx = mainPageHtml.indexOf('roomId', idx + 3);
+        const excerpt = mainPageHtml.substr(idx, 50);
+        let matchExcerpt = excerpt.match(/roomId":"([0-9]+)"/);
+        if (matchExcerpt && matchExcerpt[1]) return matchExcerpt[1];
+    } while (idx >= 0);
+
     let matchMeta = mainPageHtml.match(/room_id=([0-9]*)/);
     if (matchMeta && matchMeta[1]) return matchMeta[1];
 
@@ -9,12 +19,12 @@ function getRoomIdFromMainPageHtml(mainPageHtml) {
 
     let validResponse = mainPageHtml.includes('"og:url"');
 
-    throw new Error(validResponse ? 'User might be offline.' : 'Your IP or country might be blocked by TikTok.');
+    throw new UserOfflineError(validResponse ? 'User might be offline.' : 'Your IP or country might be blocked by TikTok.');
 }
 
 function validateAndNormalizeUniqueId(uniqueId) {
     if (typeof uniqueId !== 'string') {
-        throw new Error("Missing or invalid value for 'uniqueId'. Please provide the username from TikTok URL.");
+        throw new InvalidUniqueIdError("Missing or invalid value for 'uniqueId'. Please provide the username from TikTok URL.");
     }
 
     // Support full URI
@@ -23,23 +33,33 @@ function validateAndNormalizeUniqueId(uniqueId) {
     uniqueId = uniqueId.replace('@', '');
     uniqueId = uniqueId.trim();
 
-    if (!uu.includes(uniqueId)) {
-        uu.push(uniqueId);
-    }
-
     return uniqueId;
 }
 
-function getUuc() {
-    return uu.length;
+function addUniqueId(uniqueId) {
+    const existingEntry = uu.find((x) => x.uniqueId === uniqueId);
+    if (existingEntry) {
+        existingEntry.ts = new Date().getTime();
+    } else {
+        uu.push({
+            uniqueId,
+            ts: new Date().getTime(),
+        });
+    }
 }
 
-setInterval(() => {
-    uu = [];
-}, 1000 * 60 * 30);
+function removeUniqueId(uniqueId) {
+    uu = uu.filter((x) => x.uniqueId !== uniqueId);
+}
+
+function getUuc() {
+    return uu.filter((x) => x.ts > new Date().getTime() - 10 * 60000).length;
+}
 
 module.exports = {
     getRoomIdFromMainPageHtml,
     validateAndNormalizeUniqueId,
     getUuc,
+    addUniqueId,
+    removeUniqueId,
 };

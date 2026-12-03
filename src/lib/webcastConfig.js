@@ -17,7 +17,7 @@ module.exports = {
         device_platform: 'web',
         focus_state: true,
         from_page: 'user',
-        history_len: 4,
+        history_len: 0,
         is_fullscreen: false,
         is_page_visible: true,
         did_rule: 3,
@@ -30,9 +30,9 @@ module.exports = {
         tz_name: 'Europe/Berlin',
         referer: 'https://www.tiktok.com/',
         root_referer: 'https://www.tiktok.com/',
-        version_code: 180800,
+        host: 'https://webcast.tiktok.com',
         webcast_sdk_version: '1.3.0',
-        update_version_code: '1.3.0',
+        update_version_code: '1.3.0'
     },
     DEFAULT_REQUEST_HEADERS: {
         Connection: 'keep-alive',
@@ -44,4 +44,5 @@ module.exports = {
         'Accept-Language': 'en-US,en;q=0.9',
         'Accept-Encoding': 'gzip, deflate',
     },
+    WEBCAST_VERSION_CODE: '180800',
 };

@@ -8,14 +8,14 @@ class WebcastWebsocket extends websocket.client {
         this.pingInterval = null;
         this.connection = null;
         this.wsParams = { ...clientParams, ...wsParams };
-        this.wsUrlWithParams = `${wsUrl}?${new URLSearchParams(this.wsParams)}`;
+        this.wsUrlWithParams = `${wsUrl}?${new URLSearchParams(this.wsParams)}&version_code=${Config.WEBCAST_VERSION_CODE}`;
         this.wsHeaders = {
             Cookie: cookieJar.getCookieString(),
             ...(customHeaders || {}),
         };
 
         this.#handleEvents();
-        this.connect(this.wsUrlWithParams, 'echo-protocol', Config.TIKTOK_URL_WEBCAST, this.wsHeaders, websocketOptions);
+        this.connect(this.wsUrlWithParams, '', Config.TIKTOK_URL_WEB, this.wsHeaders, websocketOptions);
     }
 
     #handleEvents() {
